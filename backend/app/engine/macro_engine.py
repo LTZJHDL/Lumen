@@ -1,231 +1,235 @@
 import asyncio
-import copy
-from typing import List, Dict, Optional
-from app.models.schemas import TokenEmbedding, CoreEmbedding, DetailEmbedding, Commit, ControlRequest, TaskFormatOutput
-from app.subagents.cls_agent import cls_init_subagent
+from datetime import datetime, timezone
+from typing import Dict, List, Optional
+
+from app.engine.operation_executor import (
+    active_work_tokens,
+    append_commit,
+    apply_cherry_pick,
+    apply_merge,
+    apply_revert,
+    apply_split,
+    create_reference_token,
+    create_work_token,
+    make_commit,
+    update_token_result,
+)
+from app.models.control_requests import CherryPickRequest, MergeRequest, NeedMoreInfoRequest, RevertRequest, SplitRequest
+from app.models.engine_types import ControlRequest, SessionJob, SessionState, TaskFormatOutput, TokenEmbedding
 from app.subagents.attention_agent import attention_subagent
-from app.subagents.ffn_agent import ffn_subagent
+from app.subagents.cls_agent import cls_init_subagent
 from app.subagents.cls_review_agent import cls_review_subagent
+from app.subagents.ffn_agent import ffn_subagent
 from app.subagents.synthesis_agent import synthesis_subagent
 
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
 class MacroEngine:
-    def __init__(self):
-        self.tokens: Dict[str, TokenEmbedding] = {}
-        self.iteration: int = 0
-        self.global_status: str = "IDLE"
-        self.history_snapshots = [] # purely for visualization
-        self.final_answer: Optional[str] = None
-        self.global_goal: str = ""
-        self.top_k: int = 3  # Sparse attention top-k parameter
+    def __init__(
+        self,
+        *,
+        session_id: str = '',
+        title: str = 'Session',
+        created_at: Optional[str] = None,
+        updated_at: Optional[str] = None,
+        tokens: Optional[Dict[str, TokenEmbedding]] = None,
+        iteration: int = 0,
+        global_status: str = 'IDLE',
+        final_answer: Optional[str] = None,
+        global_goal: str = '',
+        top_k: int = 3,
+    ):
+        self.session_id = session_id
+        self.title = title
+        self.created_at = created_at or _utc_now()
+        self.updated_at = updated_at or self.created_at
+        self.tokens = tokens or {}
+        self.iteration = iteration
+        self.global_status = global_status
+        self.final_answer = final_answer
+        self.global_goal = global_goal
+        self.top_k = top_k
+        self.history_snapshots = []
 
-    async def initialize_task(self, user_goal: str, preserve_final_answer: bool = True):
-        """
-        Dynamically initializes tasks. If tokens already exist, it acts as a delta initialization,
-        allowing the system to spawn new tasks based on the new/updated user goal.
-        If preserve_final_answer is True and there's an existing final_answer, it is saved
-        as a reference token before re-initialization.
-        """
-        # Preserve old final answer as a reference token if applicable
+    @classmethod
+    def from_session_state(cls, state: SessionState) -> 'MacroEngine':
+        return cls(
+            session_id=state.session_id,
+            title=state.title,
+            created_at=state.created_at,
+            updated_at=state.updated_at,
+            tokens=state.tokens,
+            iteration=state.iteration,
+            global_status=state.global_status,
+            final_answer=state.final_answer,
+            global_goal=state.global_goal,
+            top_k=state.top_k,
+        )
+
+    def to_session_state(self, *, current_job: Optional[SessionJob] = None) -> SessionState:
+        return SessionState(
+            session_id=self.session_id,
+            title=self.title,
+            iteration=self.iteration,
+            global_status=self.global_status,
+            global_goal=self.global_goal,
+            final_answer=self.final_answer,
+            top_k=self.top_k,
+            tokens=self.tokens,
+            current_job=current_job,
+            created_at=self.created_at,
+            updated_at=self.updated_at,
+        )
+
+    async def initialize_task(self, user_goal: str, preserve_final_answer: bool = True) -> None:
         if preserve_final_answer and self.final_answer:
-            title = f"Previous Answer (Iter {self.iteration})"
-            self.add_reference_token(title, self.final_answer)
-
-        self.global_status = "INITIALIZING"
+            title = f'Previous Answer (Iter {self.iteration})'
+            reference = create_reference_token(title=title, content=self.final_answer)
+            self.tokens[reference.token_id] = reference
+        self.global_status = 'INITIALIZING'
         self.global_goal = user_goal
-
         existing_tokens = list(self.tokens.values()) if self.tokens else None
         new_tokens = await cls_init_subagent(user_goal, existing_tokens)
-
-        for t in new_tokens:
-            self.tokens[t.token_id] = t
-
-        self.global_status = "RUNNING"
-        self.final_answer = None  # Reset final answer after re-initializing
-        self._snapshot()
+        for token in new_tokens:
+            self.tokens[token.token_id] = token
+        self.global_status = 'RUNNING'
+        self.final_answer = None
 
     def add_reference_token(self, title: str, content: str) -> TokenEmbedding:
-        """
-        Creates a reference token (status=CACHED, is_reference=True) with the given title and content.
-        Reference tokens provide context to attention but do not participate in FFN processing.
-        """
-        init_commit = Commit(
-            author="user",
-            action="INIT",
-            summary=f"Reference: {title}",
-            diff_details="Reference document added. Full content available in current_result."
-        )
-        token = TokenEmbedding(
-            status="CACHED",
-            is_reference=True,
-            core=CoreEmbedding(
-                task_definition=title,
-                current_summary=content[:100] + "..." if len(content) > 100 else content,
-            ),
-            detail=DetailEmbedding(
-                full_task_description=title,
-                commit_history=[init_commit],
-                current_result=content,
-            ),
-        )
+        token = create_reference_token(title=title, content=content)
         self.tokens[token.token_id] = token
         return token
 
-    def _check_structural_convergence(self) -> bool:
-        """All work tokens are CACHED → converged. No work tokens → False."""
-        work_tokens = [t for t in self.tokens.values() if not t.is_reference]
-        if not work_tokens:
-            return False
-        return all(t.status == "CACHED" for t in work_tokens)
+    def delete_reference_token(self, token_id: str) -> None:
+        token = self.tokens.get(token_id)
+        if token is None:
+            raise ValueError('Token not found.')
+        if not token.is_reference:
+            raise ValueError('Only reference tokens can be deleted via this operation.')
+        del self.tokens[token_id]
 
     def add_manual_task(self, formatted_task: TaskFormatOutput) -> TokenEmbedding:
-        """
-        Creates a new ACTIVE work token from a formatted task.
-        If the engine is CONVERGED, transitions back to RUNNING.
-        """
-        init_commit = Commit(
-            author="user",
-            action="INIT",
-            summary=f"Manual task: {formatted_task.core_task_definition}",
-            diff_details=formatted_task.detail_task_description
-        )
-        token = TokenEmbedding(
-            status="ACTIVE",
-            is_reference=False,
-            core=CoreEmbedding(
-                task_definition=formatted_task.core_task_definition,
-                current_summary="Pending — manually added task",
-            ),
-            detail=DetailEmbedding(
-                full_task_description=formatted_task.detail_task_description,
-                commit_history=[init_commit],
-                current_result="",
-            ),
+        token = create_work_token(
+            task_definition=formatted_task.core_task_definition,
+            detail_description=formatted_task.detail_task_description,
+            parent_id=None,
+            author='user',
+            summary=f'Manual task: {formatted_task.core_task_definition}',
+            diff_details=formatted_task.detail_task_description,
+            current_result='',
         )
         self.tokens[token.token_id] = token
-
-        # If engine was converged, transition back to RUNNING
-        if self.global_status == "CONVERGED":
-            self.global_status = "RUNNING"
-
+        if self.global_status == 'CONVERGED':
+            self.global_status = 'RUNNING'
         return token
 
+    def reset(self) -> None:
+        self.tokens.clear()
+        self.iteration = 0
+        self.global_status = 'IDLE'
+        self.final_answer = None
+        self.global_goal = ''
+
     async def run_one_iteration(self) -> bool:
-        """
-        Runs exactly one iteration of Attention -> FFN -> CLS Review.
-        Returns `True` if converged, `False` otherwise.
-        Convergence is structural: all work tokens must be CACHED.
-        When converged, the Synthesis Agent produces the final answer.
-        """
-        if self.global_status == "CONVERGED":
+        if self.global_status == 'CONVERGED':
             return True
-        if self.global_status != "RUNNING":
+        if self.global_status != 'RUNNING':
             return False
-
-        active_tokens = [t for t in self.tokens.values() if t.status == "ACTIVE"]
-
+        active_tokens = [token for token in active_work_tokens(self.tokens.values()) if token.status == 'ACTIVE']
         if not active_tokens:
-            # No active tokens — check structural convergence
-            if self._check_structural_convergence():
-                synthesis_result = await synthesis_subagent(self.global_goal, list(self.tokens.values()))
-                self.global_status = "CONVERGED"
-                self.final_answer = synthesis_result.final_answer
-                self._snapshot()
-                return True
-            # Not converged (only ref tokens, or VERIFYING/FAILED tokens remain) — nothing to do
-            return False
-
+            return await self._finalize_if_converged()
         next_iteration = self.iteration + 1
-
-        # Phase 1: Attention (Parallel for all active tokens — may raise)
-        attention_tasks = [attention_subagent(t, list(self.tokens.values()), top_k=self.top_k) for t in active_tokens]
+        attention_tasks = [attention_subagent(token, list(self.tokens.values()), top_k=self.top_k) for token in active_tokens]
         attention_results = await asyncio.gather(*attention_tasks)
-
-        # Map token_id to AttentionOutput
-        attention_map = {res.query_token_id: res for res in attention_results if res}
-
-        # Phase 2: FFN (Parallel — may raise)
-        ffn_tasks = []
-        for t in active_tokens:
-            insight = attention_map.get(t.token_id)
-            ffn_tasks.append(ffn_subagent(t, insight))
-
+        attention_map = {result.query_token_id: result for result in attention_results if result}
+        ffn_tasks = [ffn_subagent(token, attention_map.get(token.token_id)) for token in active_tokens]
         ffn_outputs = await asyncio.gather(*ffn_tasks)
-
-        # Attention + FFN both succeeded — now safe to commit the iteration
         self.iteration = next_iteration
-
         all_control_requests: List[ControlRequest] = []
-
-        # Update tokens with FFN results
-        for ffn_out in ffn_outputs:
-            token = self.tokens[ffn_out.token_id]
-
-            # Create a Commit
-            new_commit = Commit(
-                author="ffn_subagent",
-                action="UPDATE",
-                summary=f"Iteration {self.iteration} Update",
-                diff_details=ffn_out.reasoning_process
+        for output in ffn_outputs:
+            token = self.tokens[output.token_id]
+            update_token_result(token, output.new_result)
+            new_commit = make_commit(
+                author='ffn_subagent',
+                action='UPDATE',
+                summary=f'Iteration {self.iteration} Update',
+                diff_details=output.reasoning_process,
+                result_snapshot=output.new_result,
             )
-
-            token.detail.commit_history.append(new_commit)
-            token.detail.current_result = ffn_out.new_result
-            token.core.current_summary = ffn_out.new_result[:100] + "..." # basic summary
-            token.core.recent_commits_summary.append(new_commit.summary)
-            if len(token.core.recent_commits_summary) > 5:
-                token.core.recent_commits_summary.pop(0)
-
-            all_control_requests.extend(ffn_out.control_requests)
-
-            # The token asks to be completed, but only CLS review can finalize it to CACHED
-            if ffn_out.is_completed:
-                token.status = "VERIFYING"
-
-        # Phase 3: CLS Review — token lifecycle management only
+            append_commit(token, new_commit)
+            all_control_requests.extend(output.control_requests)
+            if output.is_completed:
+                token.status = 'VERIFYING'
         review_result = await cls_review_subagent(
             list(self.tokens.values()),
             all_control_requests,
-            global_goal=self.global_goal
+            global_goal=self.global_goal,
         )
+        self._apply_review_result(review_result.tokens_to_cache, review_result.operations_to_apply)
+        for token_id, token in self.tokens.items():
+            if token.status == 'VERIFYING' and token_id not in review_result.tokens_to_cache:
+                token.status = 'ACTIVE'
+        return await self._finalize_if_converged()
 
-        # Enact CLS Decisions
-        for t_id in review_result.tokens_to_cache:
-            if t_id in self.tokens:
-                self.tokens[t_id].status = "CACHED"
-
-        # NOTE: SPLIT/MERGE control requests are logged in review_result.global_reasoning
-        # but not yet executed by the engine. Future implementation needed.
-
-        # Revert VERIFYING tokens not approved by CLS back to ACTIVE
-        for t_id, token in self.tokens.items():
-            if token.status == "VERIFYING" and t_id not in review_result.tokens_to_cache:
-                token.status = "ACTIVE"
-
-        # Structural convergence check after CLS Review
-        if self._check_structural_convergence():
-            synthesis_result = await synthesis_subagent(self.global_goal, list(self.tokens.values()))
-            self.global_status = "CONVERGED"
-            self.final_answer = synthesis_result.final_answer
-
-        self._snapshot()
-        return self.global_status == "CONVERGED"
-
-    async def run_auto_iterations(self, max_iterations: int = 5) -> bool:
-        """
-        Automatically runs up to `max_iterations` or until convergence.
-        Returns True if it converged, False if it hit the limit.
-        """
-        for _ in range(max_iterations):
+    async def run_auto_iterations(self, max_iterations: int = 5, should_stop=None, progress_callback=None) -> bool:
+        for index in range(max_iterations):
+            if should_stop and should_stop():
+                return False
             is_converged = await self.run_one_iteration()
+            if progress_callback:
+                progress_callback(index + 1, max_iterations)
             if is_converged:
                 return True
         return False
 
-    def _snapshot(self):
-        # Store a copy of current state for the frontend to query history
-        self.history_snapshots.append({
-            "iteration": self.iteration,
-            "status": self.global_status,
-            "tokens": copy.deepcopy(list(self.tokens.values())),
-            "final_answer": self.final_answer
-        })
+    async def _finalize_if_converged(self) -> bool:
+        if not self._check_structural_convergence():
+            return False
+        synthesis_result = await synthesis_subagent(self.global_goal, list(self.tokens.values()))
+        self.global_status = 'CONVERGED'
+        self.final_answer = synthesis_result.final_answer
+        return True
+
+    def _apply_review_result(self, tokens_to_cache: List[str], operations: List[ControlRequest]) -> None:
+        for token_id in tokens_to_cache:
+            token = self.tokens.get(token_id)
+            if token is None or token.status == 'CACHED':
+                continue
+            token.status = 'CACHED'
+            done_commit = make_commit(
+                author='cls_review_agent',
+                action='MARK_DONE',
+                summary=f'Token cached after iteration {self.iteration}',
+                diff_details='CLS review approved this result as complete.',
+                result_snapshot=token.detail.current_result,
+            )
+            append_commit(token, done_commit)
+        for operation in operations:
+            self._apply_operation(operation)
+
+    def _apply_operation(self, operation: ControlRequest) -> None:
+        if isinstance(operation, SplitRequest):
+            apply_split(self.tokens, operation)
+            return
+        if isinstance(operation, MergeRequest):
+            apply_merge(self.tokens, operation)
+            return
+        if isinstance(operation, RevertRequest):
+            apply_revert(self.tokens, operation)
+            return
+        if isinstance(operation, CherryPickRequest):
+            apply_cherry_pick(self.tokens, operation)
+            return
+        if isinstance(operation, NeedMoreInfoRequest):
+            return
+        raise ValueError(f'Unsupported operation type: {type(operation)!r}')
+
+    def _check_structural_convergence(self) -> bool:
+        work_tokens = active_work_tokens(self.tokens.values())
+        if not work_tokens:
+            return False
+        return all(token.status == 'CACHED' for token in work_tokens)
+

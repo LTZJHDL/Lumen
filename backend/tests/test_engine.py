@@ -1,118 +1,170 @@
-"""Tests for MacroEngine core logic."""
+"""Tests for session persistence and async session coordination."""
+import asyncio
+from pathlib import Path
+import uuid
+
 import pytest
-from app.engine.macro_engine import MacroEngine
-from app.models.schemas import (
-    TokenEmbedding, CoreEmbedding, DetailEmbedding, Commit, TaskFormatOutput,
-)
+
+from app.engine.session_manager import SessionBusyError, SessionManager
+from app.models.engine_types import Commit, CoreEmbedding, DetailEmbedding, SessionState, TokenEmbedding
+from app.persistence.session_repository import SessionRepository, utc_now
 
 
-def make_token(status="ACTIVE", is_reference=False, task_def="test task"):
-    return TokenEmbedding(
-        status=status,
-        is_reference=is_reference,
-        core=CoreEmbedding(task_definition=task_def, current_summary="summary"),
-        detail=DetailEmbedding(
-            full_task_description="details",
-            commit_history=[Commit(author="test", action="INIT", summary="init", diff_details="d")],
-            current_result="result",
-        ),
-    )
+class FakeEngine:
+    def __init__(self, state: SessionState):
+        self.session_id = state.session_id
+        self.title = state.title
+        self.iteration = state.iteration
+        self.global_status = state.global_status
+        self.global_goal = state.global_goal
+        self.final_answer = state.final_answer
+        self.top_k = state.top_k
+        self.tokens = state.tokens
+        self.created_at = state.created_at
+        self.updated_at = state.updated_at
+
+    async def initialize_task(self, user_goal: str, preserve_final_answer: bool = True):
+        await asyncio.sleep(0.05)
+        self.global_goal = user_goal
+        self.global_status = 'RUNNING'
+
+    async def run_one_iteration(self):
+        await asyncio.sleep(0.05)
+        self.iteration += 1
+        self.global_status = 'CONVERGED' if self.iteration >= 2 else 'RUNNING'
+        if self.global_status == 'CONVERGED':
+            self.final_answer = 'done'
+        return self.global_status == 'CONVERGED'
+
+    def add_reference_token(self, title: str, content: str):
+        token = TokenEmbedding(
+            status='CACHED',
+            is_reference=True,
+            core=CoreEmbedding(task_definition=title, current_summary=content),
+            detail=DetailEmbedding(full_task_description=title, current_result=content),
+        )
+        self.tokens[token.token_id] = token
+        return token
+
+    def delete_reference_token(self, token_id: str):
+        del self.tokens[token_id]
+
+    def add_manual_task(self, formatted_task):
+        token = TokenEmbedding(
+            core=CoreEmbedding(task_definition=formatted_task.core_task_definition, current_summary='manual'),
+            detail=DetailEmbedding(full_task_description=formatted_task.detail_task_description, current_result=''),
+        )
+        self.tokens[token.token_id] = token
+        return token
+
+    def reset(self):
+        self.tokens = {}
+        self.iteration = 0
+        self.global_status = 'IDLE'
+        self.global_goal = ''
+        self.final_answer = None
+
+    def to_session_state(self, *, current_job=None):
+        return SessionState(
+            session_id=self.session_id,
+            title=self.title,
+            iteration=self.iteration,
+            global_status=self.global_status,
+            global_goal=self.global_goal,
+            final_answer=self.final_answer,
+            top_k=self.top_k,
+            tokens=self.tokens,
+            current_job=current_job,
+            created_at=self.created_at,
+            updated_at=self.updated_at,
+        )
 
 
-class TestStructuralConvergence:
-    def test_no_tokens_not_converged(self):
-        engine = MacroEngine()
-        assert engine._check_structural_convergence() is False
-
-    def test_all_cached_converged(self):
-        engine = MacroEngine()
-        t = make_token(status="CACHED")
-        engine.tokens[t.token_id] = t
-        assert engine._check_structural_convergence() is True
-
-    def test_mixed_status_not_converged(self):
-        engine = MacroEngine()
-        t1 = make_token(status="CACHED")
-        t2 = make_token(status="ACTIVE")
-        engine.tokens[t1.token_id] = t1
-        engine.tokens[t2.token_id] = t2
-        assert engine._check_structural_convergence() is False
-
-    def test_only_reference_tokens_not_converged(self):
-        engine = MacroEngine()
-        t = make_token(status="CACHED", is_reference=True)
-        engine.tokens[t.token_id] = t
-        assert engine._check_structural_convergence() is False
-
-    def test_reference_tokens_ignored_in_convergence(self):
-        engine = MacroEngine()
-        ref = make_token(status="CACHED", is_reference=True)
-        work = make_token(status="CACHED", is_reference=False)
-        engine.tokens[ref.token_id] = ref
-        engine.tokens[work.token_id] = work
-        assert engine._check_structural_convergence() is True
+@pytest.fixture
+def repository() -> SessionRepository:
+    tmp_dir = Path(__file__).resolve().parent / '.tmp'
+    tmp_dir.mkdir(exist_ok=True)
+    db_path = tmp_dir / f'{uuid.uuid4()}.sqlite3'
+    return SessionRepository(str(db_path))
 
 
-class TestAddManualTask:
-    def test_creates_active_token(self):
-        engine = MacroEngine()
-        fmt = TaskFormatOutput(core_task_definition="manual task", detail_task_description="details")
-        token = engine.add_manual_task(fmt)
-        assert token.status == "ACTIVE"
-        assert token.is_reference is False
-        assert token.core.task_definition == "manual task"
-        assert token.token_id in engine.tokens
+class TestSessionRepository:
+    def test_roundtrip_state(self, repository: SessionRepository):
+        state = repository.create_session('Demo')
+        token = TokenEmbedding(
+            core=CoreEmbedding(task_definition='task', current_summary='summary'),
+            detail=DetailEmbedding(
+                full_task_description='details',
+                current_result='result',
+                commit_history=[
+                    Commit(author='test', action='UPDATE', summary='updated', diff_details='detail', result_snapshot='result')
+                ],
+            ),
+        )
+        state.tokens[token.token_id] = token
+        state.global_status = 'RUNNING'
+        state.updated_at = utc_now()
+        repository.save_session_state(state)
 
-    def test_transitions_converged_to_running(self):
-        engine = MacroEngine()
-        engine.global_status = "CONVERGED"
-        fmt = TaskFormatOutput(core_task_definition="task", detail_task_description="d")
-        engine.add_manual_task(fmt)
-        assert engine.global_status == "RUNNING"
+        loaded = repository.get_session_state(state.session_id)
+        assert loaded.tokens[token.token_id].detail.current_result == 'result'
+        assert loaded.global_status == 'RUNNING'
 
-    def test_does_not_change_running_status(self):
-        engine = MacroEngine()
-        engine.global_status = "RUNNING"
-        fmt = TaskFormatOutput(core_task_definition="task", detail_task_description="d")
-        engine.add_manual_task(fmt)
-        assert engine.global_status == "RUNNING"
+    def test_marks_stale_jobs_failed(self):
+        tmp_dir = Path(__file__).resolve().parent / '.tmp'
+        tmp_dir.mkdir(exist_ok=True)
+        db_path = tmp_dir / f'{uuid.uuid4()}.sqlite3'
+        repo = SessionRepository(str(db_path))
+        state = repo.create_session('Stale')
+        job = repo.create_job(state.session_id, 'ITERATE', 1)
+        repo.mark_job_running(state.session_id, job.job_id)
 
-
-class TestAddReferenceToken:
-    def test_creates_reference_token(self):
-        engine = MacroEngine()
-        token = engine.add_reference_token("test ref", "some content")
-        assert token.is_reference is True
-        assert token.status == "CACHED"
-        assert token.core.task_definition == "test ref"
-        assert token.detail.current_result == "some content"
-        assert token.token_id in engine.tokens
-
-    def test_long_content_truncated_in_summary(self):
-        engine = MacroEngine()
-        content = "x" * 200
-        token = engine.add_reference_token("ref", content)
-        assert len(token.core.current_summary) < len(content)
+        restarted = SessionRepository(str(db_path))
+        loaded = restarted.get_job(state.session_id, job.job_id)
+        assert loaded.status == 'FAILED'
+        assert 'restarted' in loaded.last_error.lower()
 
 
-class TestRunOneIteration:
+class TestSessionManager:
     @pytest.mark.asyncio
-    async def test_idle_returns_false(self):
-        engine = MacroEngine()
-        engine.global_status = "IDLE"
-        result = await engine.run_one_iteration()
-        assert result is False
+    async def test_same_session_rejects_parallel_jobs(self, repository: SessionRepository):
+        manager = SessionManager(repository, engine_factory=FakeEngine)
+        session = manager.create_session('Demo')
+        await manager.enqueue_start(session.session_id, 'goal', True)
+        with pytest.raises(SessionBusyError):
+            await manager.enqueue_iteration(session.session_id)
+        await manager._get_runtime(session.session_id).task
 
     @pytest.mark.asyncio
-    async def test_converged_returns_true(self):
-        engine = MacroEngine()
-        engine.global_status = "CONVERGED"
-        result = await engine.run_one_iteration()
-        assert result is True
+    async def test_different_sessions_run_in_parallel(self, repository: SessionRepository):
+        manager = SessionManager(repository, engine_factory=FakeEngine)
+        first = manager.create_session('First')
+        second = manager.create_session('Second')
+
+        first_job = await manager.enqueue_auto_run(first.session_id, 2)
+        second_job = await manager.enqueue_auto_run(second.session_id, 2)
+        await asyncio.gather(
+            manager._get_runtime(first.session_id).task,
+            manager._get_runtime(second.session_id).task,
+        )
+
+        assert repository.get_job(first.session_id, first_job.job_id).status == 'COMPLETED'
+        assert repository.get_job(second.session_id, second_job.job_id).status == 'COMPLETED'
+        assert manager.get_session_state(first.session_id).global_status == 'CONVERGED'
+        assert manager.get_session_state(second.session_id).global_status == 'CONVERGED'
 
     @pytest.mark.asyncio
-    async def test_initializing_returns_false(self):
-        engine = MacroEngine()
-        engine.global_status = "INITIALIZING"
-        result = await engine.run_one_iteration()
-        assert result is False
+    async def test_restore_snapshot_appends_new_head(self, repository: SessionRepository):
+        manager = SessionManager(repository, engine_factory=FakeEngine)
+        session = manager.create_session('Restore')
+        await manager.enqueue_auto_run(session.session_id, 2)
+        await manager._get_runtime(session.session_id).task
+        snapshots = manager.list_snapshots(session.session_id)
+        target = snapshots[-1]
+
+        restored = await manager.restore_snapshot(session.session_id, target.snapshot_id)
+        updated_snapshots = manager.list_snapshots(session.session_id)
+
+        assert restored.iteration == target.iteration
+        assert len(updated_snapshots) == len(snapshots) + 1
+

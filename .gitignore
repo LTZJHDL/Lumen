@@ -40,3 +40,7 @@ desktop.ini
 
 # Logs
 *.log
+
+# Local SQLite data
+backend/data/
+backend/tests/.tmp/
