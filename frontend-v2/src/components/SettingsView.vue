@@ -1,68 +1,114 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { onMounted, ref } from 'vue'
 import type { ConfigData, SubagentConfig } from '../types/api'
 import { api } from '../api/client'
 
-// Subagent identifiers match backend keys
 const SUBAGENTS = ['cls_init', 'attention_sparse', 'attention_detail', 'ffn', 'cls_review', 'synthesis', 'task_format']
+
+type SavedSubagentConfig = {
+  base_url: string
+  model: string
+}
+
+const createBlankSubagentConfigs = (): Record<string, SubagentConfig> => (
+  Object.fromEntries(SUBAGENTS.map((subagent) => [subagent, { api_key: '', base_url: '', model: '' }])) as Record<string, SubagentConfig>
+)
+
+const createBlankSavedSubagentConfigs = (): Record<string, SavedSubagentConfig> => (
+  Object.fromEntries(SUBAGENTS.map((subagent) => [subagent, { base_url: '', model: '' }])) as Record<string, SavedSubagentConfig>
+)
+
+const createBlankKeyPreviews = (): Record<string, string> => (
+  Object.fromEntries(SUBAGENTS.map((subagent) => [subagent, ''])) as Record<string, string>
+)
+
+const normalizeSubagentConfig = (config?: SubagentConfig): SubagentConfig => ({
+  api_key: '',
+  base_url: config?.base_url ?? '',
+  model: config?.model ?? '',
+})
 
 const config = ref<ConfigData>({
   OPENAI_API_KEY: '',
   OPENAI_BASE_URL: '',
   DEFAULT_MODEL: '',
-  SUBAGENT_CONFIGS: Object.fromEntries(
-    SUBAGENTS.map(sa => [sa, { api_key: '', base_url: '', model: '' }])
-  ) as Record<string, SubagentConfig>
+  SUBAGENT_CONFIGS: createBlankSubagentConfigs(),
 })
-
+const savedSubagentConfigs = ref<Record<string, SavedSubagentConfig>>(createBlankSavedSubagentConfigs())
+const storedGlobalApiKeyPreview = ref('')
+const storedSubagentApiKeyPreview = ref<Record<string, string>>(createBlankKeyPreviews())
 const promptList = ref<string[]>([])
 const activePrompt = ref('')
 const promptContent = ref('')
 const saveStatus = ref('')
 const promptSaveStatus = ref('')
 
+const buildSubagentPatch = (): Record<string, SubagentConfig> => {
+  const patch: Record<string, SubagentConfig> = {}
+  for (const subagent of SUBAGENTS) {
+    const current = config.value.SUBAGENT_CONFIGS[subagent] ?? normalizeSubagentConfig()
+    const saved = savedSubagentConfigs.value[subagent] ?? { base_url: '', model: '' }
+    const nextPatch: SubagentConfig = {}
+    if ((current.base_url ?? '') !== saved.base_url) nextPatch.base_url = current.base_url ?? ''
+    if ((current.model ?? '') !== saved.model) nextPatch.model = current.model ?? ''
+    if (current.api_key) nextPatch.api_key = current.api_key
+    if (Object.keys(nextPatch).length > 0) patch[subagent] = nextPatch
+  }
+  return patch
+}
+
 const loadConfig = async () => {
   try {
     const data = await api.getConfig()
-    config.value = {
-      ...data,
-      SUBAGENT_CONFIGS: data.SUBAGENT_CONFIGS || {}
-    }
-    // Initialize empty configs for any missing subagents
-    SUBAGENTS.forEach(sa => {
-      if (!config.value.SUBAGENT_CONFIGS[sa]) {
-        config.value.SUBAGENT_CONFIGS[sa] = { api_key: '', base_url: '', model: '' }
+    const nextSubagentConfigs = createBlankSubagentConfigs()
+    const nextSavedSubagentConfigs = createBlankSavedSubagentConfigs()
+    const nextKeyPreviews = createBlankKeyPreviews()
+
+    for (const subagent of SUBAGENTS) {
+      const incoming = data.SUBAGENT_CONFIGS?.[subagent] ?? {}
+      nextSubagentConfigs[subagent] = normalizeSubagentConfig(incoming)
+      nextSavedSubagentConfigs[subagent] = {
+        base_url: incoming.base_url ?? '',
+        model: incoming.model ?? '',
       }
-    })
-  } catch (e) {
-    console.warn("Could not load config", e)
+      nextKeyPreviews[subagent] = incoming.api_key ?? ''
+    }
+
+    config.value = {
+      OPENAI_API_KEY: '',
+      OPENAI_BASE_URL: data.OPENAI_BASE_URL,
+      DEFAULT_MODEL: data.DEFAULT_MODEL,
+      SUBAGENT_CONFIGS: nextSubagentConfigs,
+    }
+    savedSubagentConfigs.value = nextSavedSubagentConfigs
+    storedGlobalApiKeyPreview.value = data.OPENAI_API_KEY || ''
+    storedSubagentApiKeyPreview.value = nextKeyPreviews
+  } catch (error) {
+    console.warn('Could not load config', error)
   }
 }
 
 const saveConfig = async () => {
   saveStatus.value = 'Saving...'
   try {
-    // Clean up empty override values before saving to avoid polluting env
-    const cleanedConfigs = {} as Record<string, SubagentConfig>
-    for (const [sa, conf] of Object.entries(config.value.SUBAGENT_CONFIGS)) {
-       if (conf.api_key || conf.base_url || conf.model) {
-          cleanedConfigs[sa] = {
-             ...(conf.api_key && {api_key: conf.api_key}),
-             ...(conf.base_url && {base_url: conf.base_url}),
-             ...(conf.model && {model: conf.model}),
-          }
-       }
-    }
-
-    await api.updateConfig({
-      openai_api_key: config.value.OPENAI_API_KEY,
+    const subagentPatch = buildSubagentPatch()
+    const updateRequest: {
+      openai_api_key?: string
+      openai_base_url: string
+      default_model: string
+      subagent_configs?: Record<string, SubagentConfig>
+    } = {
       openai_base_url: config.value.OPENAI_BASE_URL,
       default_model: config.value.DEFAULT_MODEL,
-      subagent_configs: cleanedConfigs
-    })
+    }
+    if (config.value.OPENAI_API_KEY) updateRequest.openai_api_key = config.value.OPENAI_API_KEY
+    if (Object.keys(subagentPatch).length > 0) updateRequest.subagent_configs = subagentPatch
+    await api.updateConfig(updateRequest)
+    await loadConfig()
     saveStatus.value = 'Saved Successfully!'
-    setTimeout(() => saveStatus.value = '', 3000)
-  } catch (e) {
+    setTimeout(() => { saveStatus.value = '' }, 3000)
+  } catch (error) {
+    console.error(error)
     saveStatus.value = 'Error Saving'
   }
 }
@@ -71,11 +117,13 @@ const loadPromptList = async () => {
   try {
     promptList.value = await api.listPrompts()
     if (promptList.value.length > 0) {
-      const first = promptList.value[0]
-      if (first) loadPrompt(first)
+      const firstPrompt = promptList.value[0]
+      if (firstPrompt) {
+        await loadPrompt(firstPrompt)
+      }
     }
-  } catch (e) {
-    console.warn("Could not load prompts list", e)
+  } catch (error) {
+    console.warn('Could not load prompts list', error)
   }
 }
 
@@ -85,8 +133,8 @@ const loadPrompt = async (name: string) => {
     promptSaveStatus.value = ''
     const data = await api.getPrompt(name)
     promptContent.value = data.content
-  } catch (e) {
-    console.error(e)
+  } catch (error) {
+    console.error(error)
   }
 }
 
@@ -94,23 +142,22 @@ const savePrompt = async () => {
   promptSaveStatus.value = 'Saving...'
   try {
     await api.updatePrompt(activePrompt.value, promptContent.value)
-    promptSaveStatus.value = "Saved successfully!"
+    promptSaveStatus.value = 'Saved successfully!'
     setTimeout(() => { promptSaveStatus.value = '' }, 3000)
-  } catch (e) {
-    promptSaveStatus.value = "Error saving"
+  } catch (error) {
+    console.error(error)
+    promptSaveStatus.value = 'Error saving'
   }
 }
 
 onMounted(() => {
-  loadConfig()
-  loadPromptList()
+  void loadConfig()
+  void loadPromptList()
 })
 </script>
 
 <template>
   <div class="h-full flex gap-6 animate-fade-in overflow-hidden">
-
-    <!-- API Configurations -->
     <section class="w-1/3 flex flex-col bg-slate-900 rounded-xl border border-slate-800 shadow-sm overflow-hidden min-w-[340px]">
       <div class="p-4 border-b border-slate-800 bg-slate-950 flex justify-between items-center z-10 shrink-0">
         <h2 class="text-sm font-semibold text-slate-100 uppercase tracking-wider">System Settings</h2>
@@ -120,52 +167,75 @@ onMounted(() => {
       </div>
 
       <div class="flex-1 overflow-y-auto custom-scrollbar p-5 space-y-6 bg-slate-900">
-        <!-- Global Settings -->
         <div>
-           <h3 class="text-xs font-bold text-slate-400 mb-3 border-b border-slate-800/50 pb-1">Global Default API</h3>
-           <div class="space-y-3">
-              <div>
-                <label class="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">Base URL</label>
-                <input type="text" v-model="config.OPENAI_BASE_URL" placeholder="https://api.openai.com/v1" class="w-full bg-slate-950 border border-slate-700/50 rounded p-2 text-xs focus:ring-1 focus:ring-blue-500 outline-none text-slate-300">
-              </div>
-              <div>
-                <label class="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">API Key</label>
-                <input type="password" v-model="config.OPENAI_API_KEY" class="w-full bg-slate-950 border border-slate-700/50 rounded p-2 text-xs focus:ring-1 focus:ring-blue-500 outline-none text-slate-300">
-              </div>
-              <div>
-                <label class="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">Default Model</label>
-                <input type="text" v-model="config.DEFAULT_MODEL" placeholder="gpt-4o" class="w-full bg-slate-950 border border-slate-700/50 rounded p-2 text-xs focus:ring-1 focus:ring-blue-500 outline-none text-slate-300">
-              </div>
-           </div>
+          <h3 class="text-xs font-bold text-slate-400 mb-3 border-b border-slate-800/50 pb-1">Global Default API</h3>
+          <div class="space-y-3">
+            <div>
+              <label class="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">Base URL</label>
+              <input type="text" v-model="config.OPENAI_BASE_URL" placeholder="https://api.openai.com/v1" class="w-full bg-slate-950 border border-slate-700/50 rounded p-2 text-xs focus:ring-1 focus:ring-blue-500 outline-none text-slate-300">
+            </div>
+            <div>
+              <label class="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">API Key</label>
+              <input type="password" v-model="config.OPENAI_API_KEY" placeholder="Enter a new key to replace the stored key" class="w-full bg-slate-950 border border-slate-700/50 rounded p-2 text-xs focus:ring-1 focus:ring-blue-500 outline-none text-slate-300">
+              <p class="mt-1 text-[10px] text-slate-500">
+                <span v-if="storedGlobalApiKeyPreview">Stored key: {{ storedGlobalApiKeyPreview }}. Leave this blank to keep it.</span>
+                <span v-else>No API key saved yet.</span>
+              </p>
+            </div>
+            <div>
+              <label class="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">Default Model</label>
+              <input type="text" v-model="config.DEFAULT_MODEL" placeholder="gpt-4o" class="w-full bg-slate-950 border border-slate-700/50 rounded p-2 text-xs focus:ring-1 focus:ring-blue-500 outline-none text-slate-300">
+            </div>
+          </div>
         </div>
 
-        <!-- Subagent Overrides -->
         <div>
-           <h3 class="text-xs font-bold text-slate-400 mb-3 border-b border-slate-800/50 pb-1 flex justify-between items-center">
-             Subagent Overrides
-             <span class="text-[9px] font-normal text-slate-500 normal-case">(Optional overrides)</span>
-           </h3>
-           <div class="space-y-4">
-              <div v-for="sa in SUBAGENTS" :key="sa" class="bg-slate-950/50 border border-slate-800 rounded p-3 relative group focus-within:ring-1 focus-within:border-blue-500/50">
-                 <h4 class="text-[11px] font-mono text-blue-400 mb-2 font-bold">{{ sa }}</h4>
-                 <div class="grid grid-cols-2 gap-2 mb-2">
-                   <div>
-                     <input type="text" :value="config.SUBAGENT_CONFIGS[sa]?.base_url ?? ''" @input="config.SUBAGENT_CONFIGS[sa] = { ...config.SUBAGENT_CONFIGS[sa], base_url: ($event.target as HTMLInputElement).value }" placeholder="Override Base URL" class="w-full bg-slate-900 border border-slate-700/50 rounded p-1.5 text-[10px] placeholder-slate-600 focus:ring-1 focus:ring-blue-500 outline-none text-slate-300">
-                   </div>
-                   <div>
-                     <input type="text" :value="config.SUBAGENT_CONFIGS[sa]?.model ?? ''" @input="config.SUBAGENT_CONFIGS[sa] = { ...config.SUBAGENT_CONFIGS[sa], model: ($event.target as HTMLInputElement).value }" placeholder="Override Model" class="w-full bg-slate-900 border border-slate-700/50 rounded p-1.5 text-[10px] placeholder-slate-600 focus:ring-1 focus:ring-blue-500 outline-none text-slate-300">
-                   </div>
-                 </div>
-                 <div>
-                   <input type="password" :value="config.SUBAGENT_CONFIGS[sa]?.api_key ?? ''" @input="config.SUBAGENT_CONFIGS[sa] = { ...config.SUBAGENT_CONFIGS[sa], api_key: ($event.target as HTMLInputElement).value }" placeholder="Override API Key" class="w-full bg-slate-900 border border-slate-700/50 rounded p-1.5 text-[10px] placeholder-slate-600 focus:ring-1 focus:ring-blue-500 outline-none text-slate-300">
-                 </div>
+          <h3 class="text-xs font-bold text-slate-400 mb-3 border-b border-slate-800/50 pb-1 flex justify-between items-center">
+            Subagent Overrides
+            <span class="text-[9px] font-normal text-slate-500 normal-case">(Optional overrides)</span>
+          </h3>
+          <div class="space-y-4">
+            <div v-for="subagent in SUBAGENTS" :key="subagent" class="bg-slate-950/50 border border-slate-800 rounded p-3 relative group focus-within:ring-1 focus-within:border-blue-500/50">
+              <h4 class="text-[11px] font-mono text-blue-400 mb-2 font-bold">{{ subagent }}</h4>
+              <div class="grid grid-cols-2 gap-2 mb-2">
+                <div>
+                  <input
+                    type="text"
+                    :value="config.SUBAGENT_CONFIGS[subagent]?.base_url ?? ''"
+                    @input="config.SUBAGENT_CONFIGS[subagent] = { ...config.SUBAGENT_CONFIGS[subagent], base_url: ($event.target as HTMLInputElement).value }"
+                    placeholder="Override Base URL"
+                    class="w-full bg-slate-900 border border-slate-700/50 rounded p-1.5 text-[10px] placeholder-slate-600 focus:ring-1 focus:ring-blue-500 outline-none text-slate-300"
+                  >
+                </div>
+                <div>
+                  <input
+                    type="text"
+                    :value="config.SUBAGENT_CONFIGS[subagent]?.model ?? ''"
+                    @input="config.SUBAGENT_CONFIGS[subagent] = { ...config.SUBAGENT_CONFIGS[subagent], model: ($event.target as HTMLInputElement).value }"
+                    placeholder="Override Model"
+                    class="w-full bg-slate-900 border border-slate-700/50 rounded p-1.5 text-[10px] placeholder-slate-600 focus:ring-1 focus:ring-blue-500 outline-none text-slate-300"
+                  >
+                </div>
               </div>
-           </div>
+              <div>
+                <input
+                  type="password"
+                  :value="config.SUBAGENT_CONFIGS[subagent]?.api_key ?? ''"
+                  @input="config.SUBAGENT_CONFIGS[subagent] = { ...config.SUBAGENT_CONFIGS[subagent], api_key: ($event.target as HTMLInputElement).value }"
+                  placeholder="Enter a new key to replace the stored override"
+                  class="w-full bg-slate-900 border border-slate-700/50 rounded p-1.5 text-[10px] placeholder-slate-600 focus:ring-1 focus:ring-blue-500 outline-none text-slate-300"
+                >
+                <p class="mt-1 text-[10px] text-slate-500">
+                  <span v-if="storedSubagentApiKeyPreview[subagent]">Stored key: {{ storedSubagentApiKeyPreview[subagent] }}. Leave blank to keep it.</span>
+                  <span v-else>No override key saved.</span>
+                </p>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </section>
 
-    <!-- Prompts Editor -->
     <section class="flex-1 flex flex-col bg-slate-900 rounded-xl border border-slate-800 shadow-sm overflow-hidden">
       <div class="p-4 border-b border-slate-800 bg-slate-950 flex flex-col shrink-0 gap-3">
         <div class="flex justify-between items-center">
@@ -196,6 +266,6 @@ onMounted(() => {
         ></textarea>
       </div>
     </section>
-
   </div>
 </template>
+

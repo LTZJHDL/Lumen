@@ -36,6 +36,11 @@ const currentJob = computed(() => {
 })
 
 const uiBusy = computed(() => requestPending.value !== null || currentJob.value !== null)
+const jobFailureMessage = computed(() => {
+  const job = selectedSession.value?.current_job
+  if (!job || job.status !== 'FAILED') return null
+  return job.last_error ? `${job.job_type} failed: ${job.last_error}` : `${job.job_type} failed.`
+})
 
 const workTokens = computed(() => {
   const tokens = selectedSession.value?.tokens ?? {}
@@ -307,7 +312,7 @@ onUnmounted(() => {
       <SessionSidebar
         :sessions="sessions"
         :selectedSessionId="selectedSessionId"
-        :busy="uiBusy"
+        :pendingAction="requestPending"
         @create="createSession"
         @select="selectSession"
         @delete="deleteSession"
@@ -319,6 +324,10 @@ onUnmounted(() => {
       <div v-if="lastError" class="bg-red-950/50 border border-red-900/50 rounded-xl px-4 py-3 text-sm text-red-300 flex items-center justify-between shrink-0">
         <span>{{ lastError }}</span>
         <button @click="lastError = null" class="text-red-400 hover:text-red-200 ml-4 text-xs font-bold">DISMISS</button>
+      </div>
+
+      <div v-if="jobFailureMessage" class="bg-amber-950/40 border border-amber-900/60 rounded-xl px-4 py-3 text-sm text-amber-200 shrink-0">
+        {{ jobFailureMessage }}
       </div>
 
       <ControlPanel
@@ -378,4 +387,5 @@ onUnmounted(() => {
     />
   </div>
 </template>
+
 

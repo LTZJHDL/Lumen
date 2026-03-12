@@ -199,3 +199,47 @@ async def test_manual_task_route(client: AsyncClient):
     assert body['core_task_definition'] == 'Formatted task'
     assert body['token_id']
 
+
+@pytest.mark.asyncio
+async def test_config_update_preserves_existing_keys_when_omitted(client: AsyncClient):
+    from app.core.config import settings
+
+    original_api_key = settings.OPENAI_API_KEY
+    original_base_url = settings.OPENAI_BASE_URL
+    original_model = settings.DEFAULT_MODEL
+    original_subagent_configs = dict(settings.SUBAGENT_CONFIGS)
+
+    settings.OPENAI_API_KEY = 'global-secret-123456789'
+    settings.OPENAI_BASE_URL = 'https://api.example.com/v1'
+    settings.DEFAULT_MODEL = 'gpt-4o'
+    settings.SUBAGENT_CONFIGS = {
+        'cls_init': {
+            'api_key': 'subagent-secret-123456789',
+            'base_url': 'https://api.example.com/v1',
+            'model': 'old-model',
+        }
+    }
+
+    try:
+        with patch('app.api.config_routes.set_key'), patch('app.api.config_routes.init_client'):
+            response = await client.post(
+                '/api/config/',
+                json={'default_model': 'gpt-5-mini', 'subagent_configs': {'cls_init': {'model': 'new-model'}}},
+            )
+            assert response.status_code == 200
+            assert settings.OPENAI_API_KEY == 'global-secret-123456789'
+            assert settings.DEFAULT_MODEL == 'gpt-5-mini'
+            assert settings.SUBAGENT_CONFIGS['cls_init']['api_key'] == 'subagent-secret-123456789'
+            assert settings.SUBAGENT_CONFIGS['cls_init']['model'] == 'new-model'
+
+            config = await client.get('/api/config/')
+            assert config.status_code == 200
+            body = config.json()
+            assert body['OPENAI_API_KEY'].endswith('***')
+            assert body['OPENAI_API_KEY'] != settings.OPENAI_API_KEY
+            assert body['SUBAGENT_CONFIGS']['cls_init']['api_key'].endswith('***')
+    finally:
+        settings.OPENAI_API_KEY = original_api_key
+        settings.OPENAI_BASE_URL = original_base_url
+        settings.DEFAULT_MODEL = original_model
+        settings.SUBAGENT_CONFIGS = original_subagent_configs

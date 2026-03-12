@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import type { SessionSummary } from '../types/api'
+import type { SessionJob, SessionSummary } from '../types/api'
 
 const props = defineProps<{
   sessions: SessionSummary[]
   selectedSessionId: string | null
-  busy: boolean
+  pendingAction: string | null
 }>()
 
 const emit = defineEmits<{
@@ -19,21 +19,27 @@ const formatTime = (value: string) => {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
 }
 
-const activeCount = computed(() => props.sessions.filter((session) => session.current_job && ['QUEUED', 'RUNNING'].includes(session.current_job.status)).length)
+const isRunningJob = (job: SessionJob | null) => job !== null && ['QUEUED', 'RUNNING'].includes(job.status)
+
+const activeCount = computed(() => props.sessions.filter((session) => isRunningJob(session.current_job)).length)
+const createDisabled = computed(() => props.pendingAction !== null)
+
+const isDeleteDisabled = (session: SessionSummary) => createDisabled.value || isRunningJob(session.current_job)
+const selectSession = (sessionId: string) => emit('select', sessionId)
 </script>
 
 <template>
   <section class="w-80 shrink-0 bg-slate-900 rounded-xl border border-slate-800 overflow-hidden flex flex-col">
     <div class="p-4 border-b border-slate-800 bg-slate-950">
-      <div class="flex items-center justify-between mb-3">
+      <div class="flex items-center justify-between mb-3 gap-3">
         <div>
           <h2 class="text-sm font-semibold text-slate-100">Sessions</h2>
           <p class="text-[11px] text-slate-500 mt-1">{{ sessions.length }} total · {{ activeCount }} active</p>
         </div>
         <button
           @click="emit('create')"
-          :disabled="busy"
-          class="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white px-3 py-1.5 rounded-lg text-[11px] font-medium"
+          :disabled="createDisabled"
+          class="inline-flex items-center justify-center min-w-[6.5rem] bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white px-3 py-1.5 rounded-lg text-[11px] font-medium"
         >
           New Session
         </button>
@@ -45,12 +51,16 @@ const activeCount = computed(() => props.sessions.filter((session) => session.cu
         No sessions yet.
       </div>
 
-      <button
+      <div
         v-for="session in sessions"
         :key="session.session_id"
-        @click="emit('select', session.session_id)"
-        class="w-full text-left rounded-xl border p-3 transition-colors"
+        class="w-full rounded-xl border p-3 transition-colors cursor-pointer"
         :class="session.session_id === selectedSessionId ? 'border-blue-500 bg-blue-950/30' : 'border-slate-800 bg-slate-900 hover:border-slate-600'"
+        role="button"
+        tabindex="0"
+        @click="selectSession(session.session_id)"
+        @keydown.enter.prevent="selectSession(session.session_id)"
+        @keydown.space.prevent="selectSession(session.session_id)"
       >
         <div class="flex items-start justify-between gap-2 mb-2">
           <div class="min-w-0">
@@ -59,14 +69,14 @@ const activeCount = computed(() => props.sessions.filter((session) => session.cu
           </div>
           <button
             @click.stop="emit('delete', session.session_id)"
-            :disabled="busy"
-            class="text-[10px] text-slate-500 hover:text-red-300 disabled:opacity-40"
+            :disabled="isDeleteDisabled(session)"
+            class="inline-flex items-center justify-center rounded-md border border-red-900/50 bg-red-950/30 px-2 py-1 text-[10px] font-medium text-red-300 hover:bg-red-950/50 disabled:opacity-40 disabled:hover:bg-red-950/30"
           >
             Delete
           </button>
         </div>
 
-        <div class="flex items-center gap-2 mb-2 text-[10px]">
+        <div class="flex items-center gap-2 mb-2 text-[10px] flex-wrap">
           <span class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-semibold">{{ session.global_status }}</span>
           <span v-if="session.current_job" class="px-1.5 py-0.5 rounded bg-emerald-950/40 text-emerald-300 font-semibold">
             {{ session.current_job.job_type }} · {{ session.current_job.status }}
@@ -81,7 +91,7 @@ const activeCount = computed(() => props.sessions.filter((session) => session.cu
           <span>Iter {{ session.iteration }}</span>
           <span>{{ formatTime(session.updated_at) }}</span>
         </div>
-      </button>
+      </div>
     </div>
   </section>
 </template>
