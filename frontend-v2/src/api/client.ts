@@ -112,6 +112,7 @@ export const api = {
     openai_api_key: string
     openai_base_url: string
     default_model: string
+    global_rpm_limit: number | null
     subagent_configs: Record<string, unknown>
   }>): Promise<ApiResponse> {
     return post<ApiResponse>(`${API_BASE}/config/`, config)

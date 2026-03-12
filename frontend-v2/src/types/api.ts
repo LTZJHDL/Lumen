@@ -132,6 +132,7 @@ export interface ConfigData {
   OPENAI_API_KEY: string
   OPENAI_BASE_URL: string
   DEFAULT_MODEL: string
+  GLOBAL_RPM_LIMIT: number | null
   SUBAGENT_CONFIGS: Record<string, SubagentConfig>
 }
 

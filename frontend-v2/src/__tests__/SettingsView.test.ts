@@ -19,6 +19,7 @@ describe('SettingsView', () => {
       OPENAI_API_KEY: 'sk-stored***',
       OPENAI_BASE_URL: 'https://api.example.com/v1',
       DEFAULT_MODEL: 'gpt-5',
+      GLOBAL_RPM_LIMIT: 120,
       SUBAGENT_CONFIGS: {
         cls_init: {
           api_key: 'sk-agent***',
@@ -41,9 +42,13 @@ describe('SettingsView', () => {
     const globalPasswordInput = passwordInputs[0]!
     expect((globalPasswordInput.element as HTMLInputElement).value).toBe('')
     expect(wrapper.text()).toContain('Stored key: sk-stored***')
+    expect(wrapper.text()).toContain('Current limit: 120 requests/minute.')
 
     const overrideModelInput = wrapper.findAll('input[placeholder="Override Model"]')[0]!
     await overrideModelInput.setValue('new-model')
+
+    const rpmInput = wrapper.find('input[placeholder="Blank means unlimited"]')
+    await rpmInput.setValue('60')
 
     const saveButton = wrapper.findAll('button').find((button) => button.text().includes('Save'))
     expect(saveButton).toBeTruthy()
@@ -52,6 +57,7 @@ describe('SettingsView', () => {
 
     const payload = api.updateConfig.mock.calls[0]![0]
     expect(payload).not.toHaveProperty('openai_api_key')
+    expect(payload.global_rpm_limit).toBe(60)
     expect(payload.subagent_configs).toEqual({
       cls_init: {
         model: 'new-model',
@@ -59,4 +65,3 @@ describe('SettingsView', () => {
     })
   })
 })
-

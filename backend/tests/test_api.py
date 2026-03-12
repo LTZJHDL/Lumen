@@ -207,11 +207,13 @@ async def test_config_update_preserves_existing_keys_when_omitted(client: AsyncC
     original_api_key = settings.OPENAI_API_KEY
     original_base_url = settings.OPENAI_BASE_URL
     original_model = settings.DEFAULT_MODEL
+    original_global_rpm_limit = settings.GLOBAL_RPM_LIMIT
     original_subagent_configs = dict(settings.SUBAGENT_CONFIGS)
 
     settings.OPENAI_API_KEY = 'global-secret-123456789'
     settings.OPENAI_BASE_URL = 'https://api.example.com/v1'
     settings.DEFAULT_MODEL = 'gpt-4o'
+    settings.GLOBAL_RPM_LIMIT = 120
     settings.SUBAGENT_CONFIGS = {
         'cls_init': {
             'api_key': 'subagent-secret-123456789',
@@ -229,6 +231,7 @@ async def test_config_update_preserves_existing_keys_when_omitted(client: AsyncC
             assert response.status_code == 200
             assert settings.OPENAI_API_KEY == 'global-secret-123456789'
             assert settings.DEFAULT_MODEL == 'gpt-5-mini'
+            assert settings.GLOBAL_RPM_LIMIT == 120
             assert settings.SUBAGENT_CONFIGS['cls_init']['api_key'] == 'subagent-secret-123456789'
             assert settings.SUBAGENT_CONFIGS['cls_init']['model'] == 'new-model'
 
@@ -237,9 +240,34 @@ async def test_config_update_preserves_existing_keys_when_omitted(client: AsyncC
             body = config.json()
             assert body['OPENAI_API_KEY'].endswith('***')
             assert body['OPENAI_API_KEY'] != settings.OPENAI_API_KEY
+            assert body['GLOBAL_RPM_LIMIT'] == 120
             assert body['SUBAGENT_CONFIGS']['cls_init']['api_key'].endswith('***')
     finally:
         settings.OPENAI_API_KEY = original_api_key
         settings.OPENAI_BASE_URL = original_base_url
         settings.DEFAULT_MODEL = original_model
+        settings.GLOBAL_RPM_LIMIT = original_global_rpm_limit
         settings.SUBAGENT_CONFIGS = original_subagent_configs
+
+
+@pytest.mark.asyncio
+async def test_config_update_roundtrip_global_rpm_limit(client: AsyncClient):
+    from app.core.config import settings
+
+    original_global_rpm_limit = settings.GLOBAL_RPM_LIMIT
+    try:
+        settings.GLOBAL_RPM_LIMIT = None
+        with patch('app.api.config_routes.set_key'), patch('app.api.config_routes.init_client'):
+            update = await client.post('/api/config/', json={'global_rpm_limit': 60})
+            assert update.status_code == 200
+            assert settings.GLOBAL_RPM_LIMIT == 60
+
+            config = await client.get('/api/config/')
+            assert config.status_code == 200
+            assert config.json()['GLOBAL_RPM_LIMIT'] == 60
+
+            clear = await client.post('/api/config/', json={'global_rpm_limit': None})
+            assert clear.status_code == 200
+            assert settings.GLOBAL_RPM_LIMIT is None
+    finally:
+        settings.GLOBAL_RPM_LIMIT = original_global_rpm_limit

@@ -10,6 +10,14 @@ type SavedSubagentConfig = {
   model: string
 }
 
+type ConfigUpdateRequest = {
+  openai_api_key?: string
+  openai_base_url: string
+  default_model: string
+  global_rpm_limit?: number | null
+  subagent_configs?: Record<string, SubagentConfig>
+}
+
 const createBlankSubagentConfigs = (): Record<string, SubagentConfig> => (
   Object.fromEntries(SUBAGENTS.map((subagent) => [subagent, { api_key: '', base_url: '', model: '' }])) as Record<string, SubagentConfig>
 )
@@ -28,13 +36,21 @@ const normalizeSubagentConfig = (config?: SubagentConfig): SubagentConfig => ({
   model: config?.model ?? '',
 })
 
+const parseOptionalRpmLimit = (rawValue: string): number | null => {
+  if (!rawValue.trim()) return null
+  const parsedValue = Number.parseInt(rawValue, 10)
+  return Number.isNaN(parsedValue) ? null : parsedValue
+}
+
 const config = ref<ConfigData>({
   OPENAI_API_KEY: '',
   OPENAI_BASE_URL: '',
   DEFAULT_MODEL: '',
+  GLOBAL_RPM_LIMIT: null,
   SUBAGENT_CONFIGS: createBlankSubagentConfigs(),
 })
 const savedSubagentConfigs = ref<Record<string, SavedSubagentConfig>>(createBlankSavedSubagentConfigs())
+const savedGlobalRpmLimit = ref<number | null>(null)
 const storedGlobalApiKeyPreview = ref('')
 const storedSubagentApiKeyPreview = ref<Record<string, string>>(createBlankKeyPreviews())
 const promptList = ref<string[]>([])
@@ -78,9 +94,11 @@ const loadConfig = async () => {
       OPENAI_API_KEY: '',
       OPENAI_BASE_URL: data.OPENAI_BASE_URL,
       DEFAULT_MODEL: data.DEFAULT_MODEL,
+      GLOBAL_RPM_LIMIT: data.GLOBAL_RPM_LIMIT,
       SUBAGENT_CONFIGS: nextSubagentConfigs,
     }
     savedSubagentConfigs.value = nextSavedSubagentConfigs
+    savedGlobalRpmLimit.value = data.GLOBAL_RPM_LIMIT
     storedGlobalApiKeyPreview.value = data.OPENAI_API_KEY || ''
     storedSubagentApiKeyPreview.value = nextKeyPreviews
   } catch (error) {
@@ -92,16 +110,12 @@ const saveConfig = async () => {
   saveStatus.value = 'Saving...'
   try {
     const subagentPatch = buildSubagentPatch()
-    const updateRequest: {
-      openai_api_key?: string
-      openai_base_url: string
-      default_model: string
-      subagent_configs?: Record<string, SubagentConfig>
-    } = {
+    const updateRequest: ConfigUpdateRequest = {
       openai_base_url: config.value.OPENAI_BASE_URL,
       default_model: config.value.DEFAULT_MODEL,
     }
     if (config.value.OPENAI_API_KEY) updateRequest.openai_api_key = config.value.OPENAI_API_KEY
+    if (config.value.GLOBAL_RPM_LIMIT !== savedGlobalRpmLimit.value) updateRequest.global_rpm_limit = config.value.GLOBAL_RPM_LIMIT
     if (Object.keys(subagentPatch).length > 0) updateRequest.subagent_configs = subagentPatch
     await api.updateConfig(updateRequest)
     await loadConfig()
@@ -186,6 +200,21 @@ onMounted(() => {
               <label class="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">Default Model</label>
               <input type="text" v-model="config.DEFAULT_MODEL" placeholder="gpt-4o" class="w-full bg-slate-950 border border-slate-700/50 rounded p-2 text-xs focus:ring-1 focus:ring-blue-500 outline-none text-slate-300">
             </div>
+            <div>
+              <label class="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">Global RPM Limit</label>
+              <input
+                type="number"
+                :value="config.GLOBAL_RPM_LIMIT ?? ''"
+                @input="config.GLOBAL_RPM_LIMIT = parseOptionalRpmLimit(($event.target as HTMLInputElement).value)"
+                min="1"
+                placeholder="Blank means unlimited"
+                class="w-full bg-slate-950 border border-slate-700/50 rounded p-2 text-xs focus:ring-1 focus:ring-blue-500 outline-none text-slate-300"
+              >
+              <p class="mt-1 text-[10px] text-slate-500">
+                <span v-if="savedGlobalRpmLimit !== null">Current limit: {{ savedGlobalRpmLimit }} requests/minute.</span>
+                <span v-else>No global RPM limit. Leave blank to keep it unlimited.</span>
+              </p>
+            </div>
           </div>
         </div>
 
@@ -268,4 +297,3 @@ onMounted(() => {
     </section>
   </div>
 </template>
-
