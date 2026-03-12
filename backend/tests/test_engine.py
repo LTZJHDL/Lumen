@@ -5,8 +5,10 @@ import uuid
 
 import pytest
 
+from app.engine.macro_engine import MacroEngine
 from app.engine.session_manager import SessionBusyError, SessionManager
-from app.models.engine_types import Commit, CoreEmbedding, DetailEmbedding, SessionState, TokenEmbedding
+from app.models.engine_types import Commit, CoreEmbedding, DetailEmbedding, SessionState, TaskFormatOutput, TokenEmbedding
+from app.models.schemas import CherryPickRequest, MergeRequest, MergeTaskDefinition, RevertRequest, SplitRequest, SplitSubtask
 from app.persistence.session_repository import SessionRepository, utc_now
 
 
@@ -168,3 +170,110 @@ class TestSessionManager:
         assert restored.iteration == target.iteration
         assert len(updated_snapshots) == len(snapshots) + 1
 
+
+class TestMacroEngineOperations:
+    def _make_engine(self) -> MacroEngine:
+        return MacroEngine(session_id='session', title='Ops', created_at=utc_now(), updated_at=utc_now())
+
+    def _make_work_token(self, token_id: str, task_def: str, result: str) -> TokenEmbedding:
+        return TokenEmbedding(
+            token_id=token_id,
+            core=CoreEmbedding(task_definition=task_def, current_summary=result),
+            detail=DetailEmbedding(
+                full_task_description=f'{task_def} details',
+                current_result=result,
+                commit_history=[
+                    Commit(author='ffn', action='UPDATE', summary='seed', diff_details='seed', result_snapshot=result)
+                ],
+            ),
+        )
+
+    def test_split_archives_parent_and_spawns_children(self):
+        engine = self._make_engine()
+        parent = self._make_work_token('parent', 'Large task', 'draft result')
+        engine.tokens[parent.token_id] = parent
+
+        engine._apply_operation(
+            SplitRequest(
+                type='SPLIT',
+                target_token_id='parent',
+                reason='Too large',
+                subtasks=[
+                    SplitSubtask(core_task_definition='Part A', detail_task_description='Do A'),
+                    SplitSubtask(core_task_definition='Part B', detail_task_description='Do B'),
+                ],
+            )
+        )
+
+        assert engine.tokens['parent'].status == 'ARCHIVED'
+        children = [token for token in engine.tokens.values() if token.parent_id == 'parent']
+        assert len(children) == 2
+
+    def test_merge_archives_sources_and_creates_new_token(self):
+        engine = self._make_engine()
+        first = self._make_work_token('a', 'Task A', 'result a')
+        second = self._make_work_token('b', 'Task B', 'result b')
+        engine.tokens = {'a': first, 'b': second}
+
+        engine._apply_operation(
+            MergeRequest(
+                type='MERGE',
+                source_token_ids=['a', 'b'],
+                reason='Duplicate work',
+                merged_task=MergeTaskDefinition(
+                    core_task_definition='Merged task',
+                    detail_task_description='Combine them',
+                ),
+            )
+        )
+
+        assert engine.tokens['a'].status == 'ARCHIVED'
+        assert engine.tokens['b'].status == 'ARCHIVED'
+        merged = [token for token in engine.tokens.values() if token.core.task_definition == 'Merged task']
+        assert len(merged) == 1
+        assert merged[0].status == 'ACTIVE'
+
+    def test_revert_restores_old_snapshot(self):
+        engine = self._make_engine()
+        token = self._make_work_token('target', 'Task', 'old result')
+        token.detail.commit_history.append(
+            Commit(author='ffn', action='UPDATE', summary='new', diff_details='new', result_snapshot='new result')
+        )
+        token.detail.current_result = 'new result'
+        token.core.current_summary = 'new result'
+        token.status = 'CACHED'
+        engine.tokens[token.token_id] = token
+        target_commit_id = token.detail.commit_history[0].commit_id
+
+        engine._apply_operation(
+            RevertRequest(
+                type='REVERT',
+                target_token_id='target',
+                target_commit_id=target_commit_id,
+                reason='Rollback',
+            )
+        )
+
+        assert engine.tokens['target'].detail.current_result == 'old result'
+        assert engine.tokens['target'].status == 'ACTIVE'
+        assert engine.tokens['target'].detail.commit_history[-1].action == 'REVERT'
+
+    def test_cherry_pick_overwrites_target_result(self):
+        engine = self._make_engine()
+        source = self._make_work_token('source', 'Source', 'source result')
+        target = self._make_work_token('target', 'Target', 'target result')
+        engine.tokens = {'source': source, 'target': target}
+        source_commit_id = source.detail.commit_history[0].commit_id
+
+        engine._apply_operation(
+            CherryPickRequest(
+                type='CHERRY_PICK',
+                source_token_id='source',
+                source_commit_id=source_commit_id,
+                target_token_id='target',
+                reason='Reuse source output',
+            )
+        )
+
+        assert engine.tokens['target'].detail.current_result == 'source result'
+        assert engine.tokens['target'].detail.commit_history[-1].action == 'CHERRY_PICK'

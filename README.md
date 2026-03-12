@@ -1,32 +1,29 @@
 # Lumen
 
-A multi-agent collaboration system inspired by the Transformer neural network architecture. It decomposes complex tasks into parallel subtasks processed by specialized LLM agents, using an iterative attention-FFN-review loop to converge on comprehensive solutions.
+Lumen is a multi-agent collaboration system inspired by Transformer architecture. It breaks complex goals into parallel subtasks, runs iterative Attention -> FFN -> CLS review loops, and now persists each session independently with asynchronous background execution.
 
 ## Architecture
 
-The system maps Transformer concepts to multi-agent orchestration:
-
 | Transformer Concept | Lumen Mapping |
 |---|---|
-| **Token** | A subtask with its own lifecycle (ACTIVE → VERIFYING → CACHED) |
+| **Token** | A subtask with its own lifecycle (`ACTIVE -> VERIFYING -> CACHED` or `ARCHIVED`) |
 | **Embedding** | Full lifecycle context: task definition, commit history, current result |
-| **CLS Token** | Global orchestrator — decomposes goals, reviews progress, produces final answer |
+| **CLS Token** | Global orchestrator that decomposes goals, approves structural operations, and synthesizes final answers |
 | **Attention** | Sparse filter + detail ranking for inter-task information exchange |
-| **FFN** | Execution engine — advances each subtask with chain-of-thought reasoning |
-| **Residual/Position** | Git-like commit log tracking all state changes (no overwrites) |
+| **FFN** | Execution engine that advances each token and can emit structural control requests |
+| **Residual / Position** | Git-like commit log tracking all state changes without overwrite |
 
-For detailed architecture documentation, see [`docs/architecture.md`](docs/architecture.md).
+For more detail, see [docs/architecture.md](docs/architecture.md).
 
 ## Features
 
-- **Parallel multi-agent processing**: All active tokens run Attention + FFN concurrently
-- **Dynamic task decomposition**: CLS agent breaks goals into 3-7 independent subtasks
-- **Delta initialization**: Update goals mid-run to spawn additional tasks without disrupting existing work
-- **Auto-convergence**: Engine detects when all work is complete and synthesizes a final answer
-- **Hot-reloadable prompts**: Edit agent prompts via the UI Prompt Lab — changes take effect immediately
-- **Per-agent API routing**: Configure different LLM providers/models for each agent stage
-- **Reference tokens**: Inject context documents that inform attention but don't participate in FFN
-- **Manual task injection**: Add custom subtasks at any point during execution
+- Multi-session workspace with SQLite-backed persistence
+- Session-scoped async jobs for `start`, `iterate`, and `auto_run`
+- Per-session history snapshots with restore
+- Structured control operations: `split`, `merge`, `revert`, `cherry-pick`
+- Raw-content copy for final answers and token results
+- Shared prompt lab and per-agent model routing
+- Reference tokens and manual task injection
 
 ## Prerequisites
 
@@ -62,15 +59,16 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Edit `backend/.env` with your API credentials:
+Edit `backend/.env` with your provider settings:
 
-```
+```env
 OPENAI_API_KEY='your-api-key-here'
 OPENAI_BASE_URL='https://api.openai.com/v1'
 DEFAULT_MODEL='gpt-4o'
+SQLITE_DB_PATH='C:/share_workspace/Lumen/backend/data/lumen.sqlite3'
 ```
 
-Works with any OpenAI-compatible API (OpenAI, DeepSeek, etc.).
+Any OpenAI-compatible API can be used.
 
 ### 4. Frontend setup
 
@@ -81,17 +79,17 @@ npm install
 
 ### 5. Start the application
 
-**Linux/macOS:**
+**Linux/macOS**
 ```bash
 ./start.sh
 ```
 
-**Windows (PowerShell):**
+**Windows (PowerShell)**
 ```powershell
 .\start.ps1
 ```
 
-**Or start manually:**
+**Manual start**
 ```bash
 # Terminal 1 — Backend
 cd backend && uvicorn main:app --reload
@@ -100,44 +98,43 @@ cd backend && uvicorn main:app --reload
 cd frontend-v2 && npm run dev
 ```
 
-Open http://localhost:5173 in your browser.
+Open <http://localhost:5173>.
 
 ## Usage
 
-1. Enter a complex goal in the **Global Objectives** text area
-2. Click **Initialize Task** — the CLS agent decomposes it into subtasks
-3. Click **Step Iteration** to run one Attention → FFN → Review cycle, or **Auto Run** for multiple
-4. Watch tokens progress through ACTIVE → VERIFYING → CACHED states
-5. Click any token card to inspect its full reasoning chain, result, and commit history
-6. When all work tokens are cached, the system converges and displays a synthesized **Final Answer**
+1. Create or select a session from the session sidebar.
+2. Enter a goal in **Global Objectives**.
+3. Use **Initialize Task**, **Step Iteration**, or **Auto Run**.
+4. Watch jobs progress per session while other sessions remain available.
+5. Inspect tokens, commit history, and snapshots.
+6. Restore a snapshot when needed, or copy raw final/token content directly.
 
 ## Project Structure
 
-```
+```text
 lumen/
 ├── backend/
-│   ├── main.py                  # FastAPI app + API endpoints
+│   ├── main.py
 │   ├── app/
-│   │   ├── api/                 # Config & prompt REST routes
-│   │   ├── core/                # Settings, logging
-│   │   ├── engine/              # MacroEngine orchestration loop
-│   │   ├── models/              # Pydantic schemas
-│   │   ├── prompts/             # Jinja2 markdown prompt templates
-│   │   ├── subagents/           # Agent implementations
-│   │   └── utils/               # LLM client wrapper
-│   ├── tests/                   # pytest test suite
-│   ├── requirements.txt
+│   │   ├── api/          # session, config, and prompt routes
+│   │   ├── core/         # settings and logging
+│   │   ├── engine/       # macro engine, session manager, control execution
+│   │   ├── models/       # Pydantic models and structured control requests
+│   │   ├── persistence/  # SQLite repository
+│   │   ├── prompts/      # markdown prompt templates
+│   │   ├── subagents/    # agent implementations
+│   │   └── utils/        # LLM client wrapper
+│   ├── tests/
 │   └── .env.example
 ├── frontend-v2/
 │   ├── src/
-│   │   ├── api/                 # Typed API client
-│   │   ├── components/          # Vue 3 components
-│   │   ├── types/               # TypeScript interfaces
+│   │   ├── api/
+│   │   ├── components/
+│   │   ├── types/
 │   │   └── App.vue
-│   └── package.json
-├── docs/                        # Architecture & design documents
-├── start.sh                     # Linux/macOS launcher
-├── start.ps1                    # Windows launcher
+├── docs/
+├── start.sh
+├── start.ps1
 └── .gitignore
 ```
 
@@ -147,16 +144,14 @@ lumen/
 
 | Variable | Description | Default |
 |---|---|---|
-| `OPENAI_API_KEY` | API key for the LLM provider | (required) |
-| `OPENAI_BASE_URL` | Base URL for the API | `https://api.openai.com/v1` |
+| `OPENAI_API_KEY` | API key for the LLM provider | required |
+| `OPENAI_BASE_URL` | Base URL for the provider | `https://api.openai.com/v1` |
 | `DEFAULT_MODEL` | Default model for all agents | `gpt-4o` |
+| `SQLITE_DB_PATH` | SQLite database path for session persistence | `backend/data/lumen.sqlite3` |
 | `CORS_ORIGINS` | Allowed CORS origins (comma-separated) | `*` |
-| `LOG_LEVEL` | Logging level (DEBUG, INFO, WARNING, ERROR) | `INFO` |
 | `SUBAGENT_CONFIGS` | JSON string of per-agent overrides | `{}` |
 
 ### Per-Agent Overrides
-
-Via the Settings UI or `SUBAGENT_CONFIGS` env var, you can assign different models/providers to each agent stage:
 
 ```json
 {
@@ -165,12 +160,12 @@ Via the Settings UI or `SUBAGENT_CONFIGS` env var, you can assign different mode
 }
 ```
 
-## Known Limitations
+## Current Notes
 
-- **No persistence**: All state is in-memory. Refreshing the page or restarting the server loses all progress.
-- **SPLIT/MERGE not implemented**: Agents can request task splits/merges, but the engine only logs these — actual execution is not yet built.
-- **Single session**: Only one global engine instance. No multi-user or session management.
-- **No streaming**: API calls are blocking; long-running iterations show no intermediate progress.
+- Each session allows at most one running job at a time, but different sessions can run in parallel.
+- Snapshot restore rewrites the current session head while preserving prior history.
+- Structural operations are approved by the CLS review stage and executed automatically by the engine.
+- There is still no live streaming UI; job progress is observed through polling.
 
 ## License
 

@@ -1,19 +1,24 @@
 import type {
-  SystemState,
-  TaskRequest,
-  ManualTaskRequest,
-  ReferenceTokenRequest,
-  EngineConfigRequest,
   ApiResponse,
-  IterateResponse,
-  ManualTaskResponse,
+  AutoRunRequest,
   ConfigData,
+  EngineConfigRequest,
+  JobResponse,
+  ManualTaskRequest,
+  ManualTaskResponse,
+  ReferenceTokenRequest,
+  SessionCreateRequest,
+  SessionHistoryResponse,
+  SessionListResponse,
+  SessionState,
+  TaskRequest,
 } from '../types/api'
 
 const API_BASE = '/api'
 
 class ApiError extends Error {
   statusCode: number
+
   constructor(statusCode: number, message: string) {
     super(message)
     this.name = 'ApiError'
@@ -39,47 +44,66 @@ function post<T>(url: string, body?: unknown): Promise<T> {
 }
 
 export const api = {
-  // --- State ---
-  getState(): Promise<SystemState> {
-    return request<SystemState>(`${API_BASE}/state`)
+  listSessions(): Promise<SessionListResponse> {
+    return request<SessionListResponse>(`${API_BASE}/sessions`)
   },
 
-  // --- Engine Actions ---
-  start(req: TaskRequest): Promise<ApiResponse> {
-    return post<ApiResponse>(`${API_BASE}/start`, req)
+  createSession(req: SessionCreateRequest = {}): Promise<SessionState> {
+    return post<SessionState>(`${API_BASE}/sessions`, req)
   },
 
-  iterate(): Promise<IterateResponse> {
-    return post<IterateResponse>(`${API_BASE}/iterate`)
+  getSession(sessionId: string): Promise<SessionState> {
+    return request<SessionState>(`${API_BASE}/sessions/${sessionId}`)
   },
 
-  autoRun(maxSteps: number): Promise<ApiResponse & { iteration: number; is_converged: boolean; final_answer: string | null }> {
-    return post(`${API_BASE}/auto_run`, { max_steps: maxSteps })
+  deleteSession(sessionId: string): Promise<ApiResponse> {
+    return request<ApiResponse>(`${API_BASE}/sessions/${sessionId}`, { method: 'DELETE' })
   },
 
-  reset(): Promise<ApiResponse> {
-    return post<ApiResponse>(`${API_BASE}/reset`)
+  startSession(sessionId: string, req: TaskRequest): Promise<JobResponse> {
+    return post<JobResponse>(`${API_BASE}/sessions/${sessionId}/start`, req)
   },
 
-  updateEngineConfig(req: EngineConfigRequest): Promise<ApiResponse> {
-    return post<ApiResponse>(`${API_BASE}/engine_config`, req)
+  iterateSession(sessionId: string): Promise<JobResponse> {
+    return post<JobResponse>(`${API_BASE}/sessions/${sessionId}/iterate`)
   },
 
-  // --- Manual Task ---
-  createManualTask(req: ManualTaskRequest): Promise<ManualTaskResponse> {
-    return post<ManualTaskResponse>(`${API_BASE}/manual_task`, req)
+  autoRunSession(sessionId: string, req: AutoRunRequest): Promise<JobResponse> {
+    return post<JobResponse>(`${API_BASE}/sessions/${sessionId}/auto_run`, req)
   },
 
-  // --- Reference Tokens ---
-  addReferenceToken(req: ReferenceTokenRequest): Promise<ApiResponse & { token_id: string }> {
-    return post(`${API_BASE}/reference_token`, req)
+  stopSession(sessionId: string): Promise<JobResponse> {
+    return post<JobResponse>(`${API_BASE}/sessions/${sessionId}/stop`)
   },
 
-  deleteReferenceToken(tokenId: string): Promise<ApiResponse> {
-    return request<ApiResponse>(`${API_BASE}/reference_token/${tokenId}`, { method: 'DELETE' })
+  resetSession(sessionId: string): Promise<SessionState> {
+    return post<SessionState>(`${API_BASE}/sessions/${sessionId}/reset`)
   },
 
-  // --- Config ---
+  getHistory(sessionId: string): Promise<SessionHistoryResponse> {
+    return request<SessionHistoryResponse>(`${API_BASE}/sessions/${sessionId}/history`)
+  },
+
+  restoreSnapshot(sessionId: string, snapshotId: string): Promise<SessionState> {
+    return post<SessionState>(`${API_BASE}/sessions/${sessionId}/history/${snapshotId}/restore`)
+  },
+
+  createManualTask(sessionId: string, req: ManualTaskRequest): Promise<ManualTaskResponse> {
+    return post<ManualTaskResponse>(`${API_BASE}/sessions/${sessionId}/manual_task`, req)
+  },
+
+  addReferenceToken(sessionId: string, req: ReferenceTokenRequest): Promise<{ status: string; session: SessionState }> {
+    return post(`${API_BASE}/sessions/${sessionId}/reference_token`, req)
+  },
+
+  deleteReferenceToken(sessionId: string, tokenId: string): Promise<{ status: string; session: SessionState }> {
+    return request(`${API_BASE}/sessions/${sessionId}/reference_token/${tokenId}`, { method: 'DELETE' })
+  },
+
+  updateEngineConfig(sessionId: string, req: EngineConfigRequest): Promise<SessionState> {
+    return post<SessionState>(`${API_BASE}/sessions/${sessionId}/engine_config`, req)
+  },
+
   getConfig(): Promise<ConfigData> {
     return request<ConfigData>(`${API_BASE}/config/`)
   },
@@ -93,7 +117,6 @@ export const api = {
     return post<ApiResponse>(`${API_BASE}/config/`, config)
   },
 
-  // --- Prompts ---
   listPrompts(): Promise<string[]> {
     return request<string[]>(`${API_BASE}/prompts/`)
   },

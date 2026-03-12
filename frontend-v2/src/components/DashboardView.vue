@@ -1,190 +1,298 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue'
-import type { SystemState, TokenEmbedding } from '../types/api'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { api } from '../api/client'
+import type { SessionSnapshot, SessionState, SessionSummary, TokenEmbedding } from '../types/api'
 import ControlPanel from './ControlPanel.vue'
-import TokenGrid from './TokenGrid.vue'
+import CopyRawButton from './CopyRawButton.vue'
+import HistoryPanel from './HistoryPanel.vue'
 import InspectorPanel from './InspectorPanel.vue'
-import ReferenceModal from './ReferenceModal.vue'
 import ManualTaskModal from './ManualTaskModal.vue'
 import MarkdownRenderer from './MarkdownRenderer.vue'
+import ReferenceModal from './ReferenceModal.vue'
+import SessionSidebar from './SessionSidebar.vue'
+import TokenGrid from './TokenGrid.vue'
 
+const sessions = ref<SessionSummary[]>([])
+const selectedSessionId = ref<string | null>(null)
+const selectedSession = ref<SessionState | null>(null)
+const historySnapshots = ref<SessionSnapshot[]>([])
+const selectedToken = ref<TokenEmbedding | null>(null)
 const userGoal = ref('')
 const autoRunSteps = ref(5)
 const topK = ref(3)
-const autoRunProgress = ref(0)
 const preserveFinalAnswer = ref(true)
+const requestPending = ref<string | null>(null)
+const lastError = ref<string | null>(null)
 const showRefModal = ref(false)
 const showManualTaskModal = ref(false)
 const manualTaskModalRef = ref<InstanceType<typeof ManualTaskModal> | null>(null)
-// Tracks which action is running
-const activeAction = ref<string | null>(null)
-const lastError = ref<string | null>(null)
-const systemState = ref<SystemState>({
-  iteration: 0,
-  global_status: 'IDLE',
-  global_goal: '',
-  final_answer: null,
-  top_k: 3,
-  tokens: {}
-})
-const selectedToken = ref<TokenEmbedding | null>(null)
+const goalDirty = ref(false)
 let pollInterval: ReturnType<typeof setInterval> | null = null
 
-const isBusy = () => activeAction.value !== null
+const currentJob = computed(() => {
+  const job = selectedSession.value?.current_job
+  if (!job) return null
+  return ['QUEUED', 'RUNNING'].includes(job.status) ? job : null
+})
 
-// Computed: split tokens into work tokens and reference tokens
+const uiBusy = computed(() => requestPending.value !== null || currentJob.value !== null)
+
 const workTokens = computed(() => {
-  return Object.fromEntries(
-    Object.entries(systemState.value.tokens).filter(([, t]) => !t.is_reference)
-  ) as Record<string, TokenEmbedding>
+  const tokens = selectedSession.value?.tokens ?? {}
+  return Object.fromEntries(Object.entries(tokens).filter(([, token]) => !token.is_reference)) as Record<string, TokenEmbedding>
 })
 
 const referenceTokens = computed(() => {
-  return Object.fromEntries(
-    Object.entries(systemState.value.tokens).filter(([, t]) => t.is_reference)
-  ) as Record<string, TokenEmbedding>
+  const tokens = selectedSession.value?.tokens ?? {}
+  return Object.fromEntries(Object.entries(tokens).filter(([, token]) => token.is_reference)) as Record<string, TokenEmbedding>
 })
 
-const fetchState = async () => {
-  try {
-    systemState.value = await api.getState()
-    if (systemState.value.global_goal && !userGoal.value) {
-      userGoal.value = systemState.value.global_goal
-    }
-    if (systemState.value.top_k && topK.value !== systemState.value.top_k) {
-      topK.value = systemState.value.top_k
-    }
-    if (selectedToken.value && systemState.value.tokens[selectedToken.value.token_id]) {
-      selectedToken.value = systemState.value.tokens[selectedToken.value.token_id] ?? null
-    }
-  } catch (e) {
-    console.error("Failed to fetch state:", e)
+async function refreshSessions() {
+  const data = await api.listSessions()
+  sessions.value = data.sessions
+  if (!selectedSessionId.value && sessions.value.length > 0) {
+    selectedSessionId.value = sessions.value[0]?.session_id ?? null
   }
-}
-
-const startTask = async () => {
-  if (!userGoal.value) return
-  activeAction.value = 'init'
-  lastError.value = null
-  try {
-    await api.start({ user_goal: userGoal.value, preserve_final_answer: preserveFinalAnswer.value })
-    await fetchState()
-  } catch (e: unknown) {
-    lastError.value = e instanceof Error ? e.message : String(e)
-  } finally {
-    activeAction.value = null
-  }
-}
-
-const runIteration = async () => {
-  activeAction.value = 'step'
-  lastError.value = null
-  try {
-    await api.iterate()
-    await fetchState()
-  } catch (e: unknown) {
-    lastError.value = e instanceof Error ? e.message : String(e)
-  } finally {
-    activeAction.value = null
-  }
-}
-
-const runAuto = async () => {
-  activeAction.value = 'auto'
-  autoRunProgress.value = 0
-  lastError.value = null
-  try {
-    for (let i = 0; i < autoRunSteps.value; i++) {
-      if (activeAction.value !== 'auto') break
-      autoRunProgress.value = i + 1
-      const data = await api.iterate()
-      await fetchState()
-      if (data.is_converged || systemState.value.global_status === 'CONVERGED') break
-    }
-  } catch (e: unknown) {
-    lastError.value = e instanceof Error ? e.message : String(e)
-  } finally {
-    activeAction.value = null
-    autoRunProgress.value = 0
-  }
-}
-
-const stopAutoRun = () => {
-  activeAction.value = null
-}
-
-const resetEngine = async () => {
-  activeAction.value = 'reset'
-  lastError.value = null
-  try {
-    await api.reset()
+  if (selectedSessionId.value && !sessions.value.some((session) => session.session_id === selectedSessionId.value)) {
+    selectedSessionId.value = sessions.value[0]?.session_id ?? null
     selectedToken.value = null
+    goalDirty.value = false
+  }
+}
+
+async function refreshSelectedSession() {
+  if (!selectedSessionId.value) {
+    selectedSession.value = null
+    historySnapshots.value = []
     userGoal.value = ''
-    await fetchState()
-  } catch (e) {
-    console.error(e)
-  } finally {
-    activeAction.value = null
+    return
+  }
+  const state = await api.getSession(selectedSessionId.value)
+  selectedSession.value = state
+  topK.value = state.top_k
+  if (!goalDirty.value) {
+    userGoal.value = state.global_goal
+  }
+  if (selectedToken.value) {
+    selectedToken.value = state.tokens[selectedToken.value.token_id] ?? null
   }
 }
 
-const updateTopK = async () => {
-  const val = Math.max(1, Math.min(topK.value || 3, 20))
-  topK.value = val
+async function refreshHistory() {
+  if (!selectedSessionId.value) {
+    historySnapshots.value = []
+    return
+  }
+  historySnapshots.value = (await api.getHistory(selectedSessionId.value)).snapshots
+}
+
+async function refreshAll() {
   try {
-    await api.updateEngineConfig({ top_k: val })
-  } catch (e) {
-    console.error("Failed to update top_k:", e)
+    await refreshSessions()
+    if (selectedSessionId.value) {
+      await Promise.all([refreshSelectedSession(), refreshHistory()])
+    }
+  } catch (error: unknown) {
+    lastError.value = error instanceof Error ? error.message : String(error)
   }
 }
 
-const addReferenceToken = async (title: string, content: string) => {
-  activeAction.value = 'addRef'
+async function createSession() {
+  requestPending.value = 'createSession'
   lastError.value = null
   try {
-    await api.addReferenceToken({ title, content })
+    const state = await api.createSession({})
+    selectedSessionId.value = state.session_id
+    goalDirty.value = false
+    await refreshAll()
+  } catch (error: unknown) {
+    lastError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    requestPending.value = null
+  }
+}
+
+async function deleteSession(sessionId: string) {
+  if (!window.confirm('Delete this session and its history?')) return
+  requestPending.value = 'deleteSession'
+  lastError.value = null
+  try {
+    await api.deleteSession(sessionId)
+    if (selectedSessionId.value === sessionId) {
+      selectedSessionId.value = null
+      selectedSession.value = null
+      selectedToken.value = null
+      goalDirty.value = false
+    }
+    await refreshAll()
+  } catch (error: unknown) {
+    lastError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    requestPending.value = null
+  }
+}
+
+async function selectSession(sessionId: string) {
+  selectedSessionId.value = sessionId
+  selectedToken.value = null
+  goalDirty.value = false
+  await refreshAll()
+}
+
+async function startTask() {
+  if (!selectedSessionId.value || !userGoal.value) return
+  requestPending.value = 'start'
+  lastError.value = null
+  try {
+    goalDirty.value = false
+    await api.startSession(selectedSessionId.value, {
+      user_goal: userGoal.value,
+      preserve_final_answer: preserveFinalAnswer.value,
+    })
+    await refreshAll()
+  } catch (error: unknown) {
+    lastError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    requestPending.value = null
+  }
+}
+
+async function runIteration() {
+  if (!selectedSessionId.value) return
+  requestPending.value = 'step'
+  lastError.value = null
+  try {
+    await api.iterateSession(selectedSessionId.value)
+    await refreshAll()
+  } catch (error: unknown) {
+    lastError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    requestPending.value = null
+  }
+}
+
+async function runAuto() {
+  if (!selectedSessionId.value) return
+  requestPending.value = 'auto'
+  lastError.value = null
+  try {
+    await api.autoRunSession(selectedSessionId.value, { max_steps: autoRunSteps.value })
+    await refreshAll()
+  } catch (error: unknown) {
+    lastError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    requestPending.value = null
+  }
+}
+
+async function stopAutoRun() {
+  if (!selectedSessionId.value) return
+  requestPending.value = 'stop'
+  try {
+    await api.stopSession(selectedSessionId.value)
+    await refreshAll()
+  } catch (error: unknown) {
+    lastError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    requestPending.value = null
+  }
+}
+
+async function resetSession() {
+  if (!selectedSessionId.value) return
+  requestPending.value = 'reset'
+  lastError.value = null
+  try {
+    await api.resetSession(selectedSessionId.value)
+    selectedToken.value = null
+    goalDirty.value = false
+    await refreshAll()
+  } catch (error: unknown) {
+    lastError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    requestPending.value = null
+  }
+}
+
+async function updateTopK() {
+  if (!selectedSessionId.value) return
+  const value = Math.max(1, Math.min(topK.value || 3, 20))
+  topK.value = value
+  try {
+    await api.updateEngineConfig(selectedSessionId.value, { top_k: value })
+    await refreshSelectedSession()
+  } catch (error: unknown) {
+    lastError.value = error instanceof Error ? error.message : String(error)
+  }
+}
+
+async function restoreSnapshot(snapshotId: string) {
+  if (!selectedSessionId.value) return
+  requestPending.value = 'restore'
+  lastError.value = null
+  try {
+    goalDirty.value = false
+    await api.restoreSnapshot(selectedSessionId.value, snapshotId)
+    selectedToken.value = null
+    await refreshAll()
+  } catch (error: unknown) {
+    lastError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    requestPending.value = null
+  }
+}
+
+async function addReferenceToken(title: string, content: string) {
+  if (!selectedSessionId.value) return
+  requestPending.value = 'addReference'
+  lastError.value = null
+  try {
+    await api.addReferenceToken(selectedSessionId.value, { title, content })
     showRefModal.value = false
-    await fetchState()
-  } catch (e: unknown) {
-    lastError.value = e instanceof Error ? e.message : String(e)
+    await refreshAll()
+  } catch (error: unknown) {
+    lastError.value = error instanceof Error ? error.message : String(error)
   } finally {
-    activeAction.value = null
+    requestPending.value = null
   }
 }
 
-const createManualTask = async (rawInput: string) => {
-  activeAction.value = 'manualTask'
+async function createManualTask(rawInput: string) {
+  if (!selectedSessionId.value) return
+  requestPending.value = 'manualTask'
   lastError.value = null
   try {
-    const data = await api.createManualTask({ raw_input: rawInput })
+    const data = await api.createManualTask(selectedSessionId.value, { raw_input: rawInput })
     if (manualTaskModalRef.value) {
       manualTaskModalRef.value.manualTaskStatus = `Task created: ${data.core_task_definition}`
     }
-    await fetchState()
+    await refreshAll()
     setTimeout(() => {
       showManualTaskModal.value = false
       if (manualTaskModalRef.value) {
         manualTaskModalRef.value.manualTaskStatus = null
       }
     }, 1500)
-  } catch (e: unknown) {
-    lastError.value = e instanceof Error ? e.message : String(e)
+  } catch (error: unknown) {
+    lastError.value = error instanceof Error ? error.message : String(error)
   } finally {
-    activeAction.value = null
+    requestPending.value = null
   }
 }
 
-const selectToken = (token: TokenEmbedding) => {
+function selectToken(token: TokenEmbedding) {
   selectedToken.value = token
 }
 
-onMounted(() => {
-  fetchState()
+function updateGoal(value: string) {
+  userGoal.value = value
+  goalDirty.value = true
+}
+
+onMounted(async () => {
+  await refreshAll()
   pollInterval = setInterval(() => {
-    if (['RUNNING', 'INITIALIZING'].includes(systemState.value.global_status) && !isBusy()) {
-      fetchState()
-    }
+    void refreshAll()
   }, 3000)
 })
 
@@ -194,77 +302,80 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="h-full flex flex-col space-y-4 animate-fade-in relative">
-
-    <!-- Error Banner -->
-    <div v-if="lastError" class="bg-red-950/50 border border-red-900/50 rounded-xl px-4 py-3 text-sm text-red-300 flex items-center justify-between shrink-0">
-      <span>{{ lastError }}</span>
-      <button @click="lastError = null" class="text-red-400 hover:text-red-200 ml-4 text-xs font-bold">DISMISS</button>
+  <div class="h-full flex gap-4 min-h-0 animate-fade-in relative">
+    <div class="w-80 shrink-0 flex flex-col gap-4 min-h-0">
+      <SessionSidebar
+        :sessions="sessions"
+        :selectedSessionId="selectedSessionId"
+        :busy="uiBusy"
+        @create="createSession"
+        @select="selectSession"
+        @delete="deleteSession"
+      />
+      <HistoryPanel :snapshots="historySnapshots" :disabled="uiBusy" @restore="restoreSnapshot" />
     </div>
 
-    <!-- Controls Section -->
-    <ControlPanel
-      :userGoal="userGoal"
-      :systemState="systemState"
-      :activeAction="activeAction"
-      :autoRunSteps="autoRunSteps"
-      :topK="topK"
-      :autoRunProgress="autoRunProgress"
-      :preserveFinalAnswer="preserveFinalAnswer"
-      @update:userGoal="userGoal = $event"
-      @update:autoRunSteps="autoRunSteps = $event"
-      @update:topK="topK = $event"
-      @update:preserveFinalAnswer="preserveFinalAnswer = $event"
-      @start="startTask"
-      @step="runIteration"
-      @auto="runAuto"
-      @stop="stopAutoRun"
-      @reset="resetEngine"
-      @updateTopK="updateTopK"
-    />
+    <div class="flex-1 min-w-0 flex flex-col gap-4">
+      <div v-if="lastError" class="bg-red-950/50 border border-red-900/50 rounded-xl px-4 py-3 text-sm text-red-300 flex items-center justify-between shrink-0">
+        <span>{{ lastError }}</span>
+        <button @click="lastError = null" class="text-red-400 hover:text-red-200 ml-4 text-xs font-bold">DISMISS</button>
+      </div>
 
-    <!-- Final Answer Highlight -->
-    <section v-if="systemState.final_answer" class="bg-emerald-950/30 border border-emerald-900/50 rounded-xl p-5 shadow-sm shrink-0">
-       <h2 class="text-xs font-bold text-emerald-400 uppercase tracking-wider mb-2 flex items-center">
-         <svg class="w-4 h-4 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
-         System Converged - Final Answer
-       </h2>
-       <MarkdownRenderer :content="systemState.final_answer" />
-    </section>
-
-    <!-- Lower Split -->
-    <div class="flex-1 flex gap-4 min-h-0 overflow-hidden">
-
-      <!-- Tokens Grid -->
-      <TokenGrid
-        :workTokens="workTokens"
-        :referenceTokens="referenceTokens"
-        :selectedTokenId="selectedToken?.token_id ?? null"
-        :activeAction="activeAction"
-        @selectToken="selectToken"
-        @addReference="showRefModal = true"
-        @addManualTask="showManualTaskModal = true"
+      <ControlPanel
+        :userGoal="userGoal"
+        :sessionState="selectedSession"
+        :requestPending="requestPending"
+        :autoRunSteps="autoRunSteps"
+        :topK="topK"
+        :preserveFinalAnswer="preserveFinalAnswer"
+        @update:userGoal="updateGoal"
+        @update:autoRunSteps="autoRunSteps = $event"
+        @update:topK="topK = $event"
+        @update:preserveFinalAnswer="preserveFinalAnswer = $event"
+        @start="startTask"
+        @step="runIteration"
+        @auto="runAuto"
+        @stop="stopAutoRun"
+        @reset="resetSession"
+        @updateTopK="updateTopK"
       />
 
-      <!-- Inspector Panel -->
-      <InspectorPanel :selectedToken="selectedToken" />
+      <section v-if="selectedSession?.final_answer" class="bg-emerald-950/30 border border-emerald-900/50 rounded-xl p-5 shadow-sm shrink-0">
+        <div class="flex items-center justify-between gap-3 mb-2">
+          <h2 class="text-xs font-bold text-emerald-400 uppercase tracking-wider">System Converged - Final Answer</h2>
+          <CopyRawButton :content="selectedSession.final_answer" />
+        </div>
+        <MarkdownRenderer :content="selectedSession.final_answer" />
+      </section>
+
+      <div class="flex-1 flex gap-4 min-h-0 overflow-hidden">
+        <TokenGrid
+          :workTokens="workTokens"
+          :referenceTokens="referenceTokens"
+          :selectedTokenId="selectedToken?.token_id ?? null"
+          :disabled="!selectedSession || uiBusy"
+          @selectToken="selectToken"
+          @addReference="showRefModal = true"
+          @addManualTask="showManualTaskModal = true"
+        />
+        <InspectorPanel :selectedToken="selectedToken" />
+      </div>
     </div>
 
-    <!-- Reference Modal -->
     <ReferenceModal
       v-if="showRefModal"
-      :activeAction="activeAction"
+      :activeAction="requestPending"
       @submit="addReferenceToken"
       @close="showRefModal = false"
     />
 
-    <!-- Manual Task Modal -->
     <ManualTaskModal
       v-if="showManualTaskModal"
       ref="manualTaskModalRef"
-      :activeAction="activeAction"
+      :activeAction="requestPending"
       @submit="createManualTask"
       @close="showManualTaskModal = false"
     />
   </div>
 </template>
+

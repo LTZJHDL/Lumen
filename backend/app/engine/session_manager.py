@@ -112,6 +112,7 @@ class SessionManager:
             self._ensure_idle(runtime)
             job = self.repository.create_job(session_id, job_type, progress_total)
             runtime.task = asyncio.create_task(self._run_job(session_id, job.job_id, job_type, payload))
+            runtime.task.add_done_callback(self._consume_task_exception)
             return self.repository.get_job(session_id, job.job_id)
 
     async def _run_job(self, session_id: str, job_id: str, job_type: str, payload: dict[str, Any]) -> None:
@@ -181,3 +182,12 @@ class SessionManager:
     def _ensure_idle(self, runtime: SessionRuntime) -> None:
         if runtime.task is not None and not runtime.task.done():
             raise SessionBusyError('Session already has a running job.')
+
+
+    @staticmethod
+    def _consume_task_exception(task: asyncio.Task) -> None:
+        try:
+            task.exception()
+        except asyncio.CancelledError:
+            return
+
